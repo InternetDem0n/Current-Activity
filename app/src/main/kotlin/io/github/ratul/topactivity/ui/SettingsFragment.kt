@@ -43,6 +43,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
     lateinit var dexClassInspector: Preference
     lateinit var runtimeInspector: Preference
     lateinit var liveActivityInspector: Preference
+    lateinit var soEditor: Preference
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         setPreferencesFromResource(R.xml.preferences, rootKey)
@@ -59,6 +60,11 @@ class SettingsFragment : PreferenceFragmentCompat() {
         dexClassInspector = findPreference("dex_class_inspector")!!
         runtimeInspector = findPreference("runtime_inspector")!!
         liveActivityInspector = findPreference("live_activity_inspector")!!
+        soEditor = findPreference("so_editor")!!
+        soEditor.setOnPreferenceClickListener {
+            startActivity(Intent(requireContext(), SoEditorActivity::class.java))
+            true
+        }
         liveActivityInspector.setOnPreferenceClickListener {
             startActivity(Intent(requireContext(), LiveActivityInspectorActivity::class.java))
             true
