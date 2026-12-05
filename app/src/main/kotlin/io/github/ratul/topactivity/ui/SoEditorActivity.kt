@@ -91,10 +91,21 @@ class SoEditorActivity : AppCompatActivity() {
 
     private fun openFile(uri:Uri) {
         try {
+            // The editor keeps an original snapshot and an editable byte-array copy.
+            // Check the declared size and estimated working set before allocating.
+            val declaredSize = contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+            if (declaredSize >= 0L) {
+                require(declaredSize <= MAX_SIZE) { "File exceeds the 1 GiB SO Editor limit." }
+                val estimatedWorkingSet = declaredSize * MEMORY_MULTIPLIER
+                val safeHeapBudget = (Runtime.getRuntime().maxMemory() * HEAP_BUDGET_FRACTION).toLong()
+                require(estimatedWorkingSet <= safeHeapBudget) {
+                    "This file is within the 1 GiB limit, but needs about " + (estimatedWorkingSet / MIB) + " MiB of working memory. Safe app-heap budget: " + (safeHeapBudget / MIB) + " MiB."
+                }
+            }
             val bytes=contentResolver.openInputStream(uri)?.use { input ->
-                val out=ByteArrayOutputStream(); val buffer=ByteArray(8192); var total=0
+                val out=ByteArrayOutputStream(); val buffer=ByteArray(8192); var total=0L
                 while(true) { val n=input.read(buffer); if(n<0) break; total+=n
-                    require(total<=MAX_SIZE) { "File exceeds 64 MiB editor limit." }; out.write(buffer,0,n) }
+                    require(total<=MAX_SIZE) { "File exceeds the 1 GiB SO Editor limit." }; out.write(buffer,0,n) }
                 out.toByteArray()
             } ?: error("Could not read file.")
             require(bytes.isNotEmpty()) { "Empty file." }
@@ -128,7 +139,7 @@ class SoEditorActivity : AppCompatActivity() {
     }
     private fun insertBytes() {
         try { val p=parseOffset(); val patch=parseHex(bytesField.text.toString())
-            require(data.size+patch.size<=MAX_SIZE) { "Result exceeds 64 MiB." }
+            require(data.size.toLong()+patch.size<=MAX_SIZE) { "Result exceeds the 1 GiB SO Editor limit." }
             remember(); data=data.copyOfRange(0,p)+patch+data.copyOfRange(p,data.size)
             status.text="Inserted ${patch.size} bytes at 0x${p.toString(16)}. ELF offsets after this point may need rebuilding."; refreshHex()
         } catch(e:Exception) { status.text="Insert failed: ${e.message}" }
@@ -216,5 +227,11 @@ class SoEditorActivity : AppCompatActivity() {
             status.text="Saved separate copy • ${data.size} bytes. Original source was not changed."
         } catch(e:Exception) { status.text="Save failed: ${e.message}" }
     }
-    companion object { private const val MAX_SIZE=64*1024*1024; private const val MAX_EDIT=16*1024 }
+    companion object {
+        private const val MAX_SIZE=1024L*1024L*1024L
+        private const val MIB=1024L*1024L
+        private const val MEMORY_MULTIPLIER=3L
+        private const val HEAP_BUDGET_FRACTION=0.70
+        private const val MAX_EDIT=16*1024
+    }
 }
