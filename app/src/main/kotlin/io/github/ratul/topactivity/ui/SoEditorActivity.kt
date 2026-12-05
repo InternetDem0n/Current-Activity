@@ -1,11 +1,10 @@
 /*
- * Current Activity - SO Analyzer and Editor
- * Copyright (C) 2026
- * Licensed under GPL-3.0-or-later.
+ * Current Activity - SO binary editor and ELF analyzer.
+ * The source document is never modified in place. All edits are in memory
+ * and can only be exported through CreateDocument as a separate file.
  */
 package io.github.ratul.topactivity.ui
 
-import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.ViewGroup
@@ -18,216 +17,204 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.setPadding
 import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import kotlin.math.min
 
-/**
- * Read-only ELF inspection plus an explicit hex patch workflow.
- * The selected source is never overwritten: Save always creates a new document.
- */
 class SoEditorActivity : AppCompatActivity() {
     private var sourceUri: Uri? = null
     private var original = byteArrayOf()
-    private var working = byteArrayOf()
-    private lateinit var report: TextView
-    private lateinit var hexInput: EditText
-    private lateinit var searchInput: EditText
+    private var data = byteArrayOf()
+    private val undo = ArrayDeque<ByteArray>()
+    private val redo = ArrayDeque<ByteArray>()
     private lateinit var status: TextView
+    private lateinit var offset: EditText
+    private lateinit var bytesField: EditText
+    private lateinit var searchField: EditText
+    private lateinit var countField: EditText
+    private lateinit var report: TextView
+    private lateinit var hexView: TextView
 
-    private val openFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) loadFile(uri)
-    }
-    private val saveCopy = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        if (uri != null) writeCopy(uri)
-    }
+    private val openDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::openFile) }
+    private val saveDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { it?.let(::saveFile) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "SO Editor & Analyzer"
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(18)
+        title = "SO File Editor"
+        val root = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(14) }
+        val scroll=ScrollView(this)
+        val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(6) }
+        scroll.addView(body)
+        root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
+        fun label(s:String,size:Float=15f) { body.addView(TextView(this).apply { text=s; textSize=size }) }
+        fun field(hintText:String, single:Boolean=true):EditText {
+            return EditText(this).apply { hint=hintText; if(!single) minLines=3 }
         }
-        val scroll = ScrollView(this)
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(8) }
-        scroll.addView(content)
-        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        fun button(label: String, action: () -> Unit) {
-            content.addView(Button(this).apply { text = label; setOnClickListener { action() } })
+        fun btn(s:String, action:()->Unit) {
+            body.addView(Button(this).apply { text=s; setOnClickListener { action() } })
         }
-        content.addView(TextView(this).apply {
-            text = "Inspect ELF shared libraries (.so). The original file is kept unchanged. Editing is applied to an in-memory copy and exported as a new file."
-            textSize = 14f
-        })
-        button("Open .so file") { openFile.launch(arrayOf("*/*")) }
-        status = TextView(this).apply { text = "No file selected"; textSize = 13f }
-        content.addView(status)
-        content.addView(TextView(this).apply { text = "ELF analysis"; textSize = 20f })
-        report = TextView(this).apply { textIsSelectable = true; textSize = 13f }
-        content.addView(report)
-        content.addView(TextView(this).apply { text = "Search printable strings"; textSize = 18f })
-        searchInput = EditText(this).apply { hint = "Text to find in strings" }
-        content.addView(searchInput)
-        button("Search strings") { searchStrings() }
-        content.addView(TextView(this).apply { text = "Hex editor (first 4 KiB)"; textSize = 18f })
-        content.addView(TextView(this).apply {
-            text = "Format: space-separated hexadecimal bytes, for example 7F 45 4C 46. Apply replaces bytes from offset 0 in the working copy. Keep the original file backed up."
-            textSize = 12f
-        })
-        hexInput = EditText(this).apply {
-            hint = "Hex bytes appear here after opening a file"
-            minLines = 5
-            setTextIsSelectable(true)
-        }
-        content.addView(hexInput, ViewGroup.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
-        button("Load first 4 KiB into hex editor") { loadHex() }
-        button("Apply hex bytes to working copy") { applyHex() }
-        button("Save modified copy…") { if (working.isNotEmpty()) saveCopy.launch(suggestedName()) else status.text = "Open a file first." }
-        button("Export unchanged copy…") { if (original.isNotEmpty()) { working = original.copyOf(); saveCopy.launch(suggestedName()) } else status.text = "Open a file first." }
+        label("Binary SO editor • ELF analyzer",22f)
+        label("Open a shared library, inspect its ELF metadata, search bytes/strings, edit offsets, undo/redo, compare changes and export a separate copy.")
+        btn("OPEN SO / BINARY FILE") { openDoc.launch(arrayOf("*/*")) }
+        status=TextView(this).apply { text="No file selected"; textSize=13f }
+        body.addView(status)
+        label("HEX VIEW (256 bytes from selected offset)",18f)
+        offset=field("Offset: decimal or 0x hexadecimal")
+        offset.setText("0")
+        body.addView(offset)
+        btn("GO TO OFFSET") { refreshHex() }
+        hexView=TextView(this).apply { textIsSelectable=true; typeface=android.graphics.Typeface.MONOSPACE; textSize=12f }
+        body.addView(hexView)
+        label("EDIT BYTES",18f)
+        label("Enter bytes separated by spaces, e.g. 48 89 E5. These operations change only the in-memory copy.")
+        bytesField=field("Hex bytes: 48 89 E5",false)
+        body.addView(bytesField,ViewGroup.LayoutParams(-1,ViewGroup.LayoutParams.WRAP_CONTENT))
+        btn("REPLACE BYTES AT OFFSET") { replaceBytes() }
+        countField=field("Byte count for insert/delete")
+        body.addView(countField)
+        btn("INSERT BYTES AT OFFSET") { insertBytes() }
+        btn("DELETE BYTES AT OFFSET") { deleteBytes() }
+        btn("UNDO") { undoEdit() }
+        btn("REDO") { redoEdit() }
+        label("SEARCH & REPLACE",18f)
+        label("Search supports ASCII text or hex bytes. Hex example: DE AD BE EF. Replace is same-length only, so later file offsets do not shift.")
+        searchField=field("ASCII text or hex bytes")
+        body.addView(searchField)
+        btn("FIND FIRST MATCH") { findBytes() }
+        btn("REPLACE ALL MATCHES (SAME LENGTH)") { replaceAll() }
+        btn("COMPARE WITH ORIGINAL") { compareOriginal() }
+        btn("SAVE EDITED COPY AS…") { if(data.isNotEmpty()) saveDoc.launch(outputName()) else status.text="Open a file first." }
+        btn("RE-ANALYZE ELF / REFRESH VIEW") { analyze() }
+        label("ELF ANALYSIS • SECTIONS • SYMBOLS • DEPENDENCIES",18f)
+        report=TextView(this).apply { textIsSelectable=true; textSize=12f; typeface=android.graphics.Typeface.MONOSPACE }
+        body.addView(report)
         setContentView(root)
+        refreshHex()
     }
 
-    private fun loadFile(uri: Uri) {
+    private fun openFile(uri:Uri) {
         try {
-            val bytes = contentResolver.openInputStream(uri)?.use { input ->
-                val out = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                var total = 0
-                while (true) {
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    total += n
-                    require(total <= MAX_FILE_SIZE) { "File is larger than 64 MiB. Choose a smaller library." }
-                    out.write(buffer, 0, n)
-                }
+            val bytes=contentResolver.openInputStream(uri)?.use { input ->
+                val out=ByteArrayOutputStream(); val buffer=ByteArray(8192); var total=0
+                while(true) { val n=input.read(buffer); if(n<0) break; total+=n
+                    require(total<=MAX_SIZE) { "File exceeds 64 MiB editor limit." }; out.write(buffer,0,n) }
                 out.toByteArray()
-            } ?: error("Unable to read selected file.")
-            require(bytes.isNotEmpty()) { "The selected file is empty." }
-            sourceUri = uri
-            original = bytes
-            working = bytes.copyOf()
-            status.text = "Loaded ${uri.lastPathSegment ?: "library"} • ${bytes.size} bytes"
-            report.text = ElfReport(bytes).render()
-            hexInput.setText(bytes.take(4096).joinToString(" ") { "%02X".format(it.toInt() and 0xff) })
-        } catch (e: Exception) {
-            status.text = "Open failed: ${e.message ?: e.javaClass.simpleName}"
-        }
+            } ?: error("Could not read file.")
+            require(bytes.isNotEmpty()) { "Empty file." }
+            sourceUri=uri; original=bytes; data=bytes.copyOf(); undo.clear(); redo.clear()
+            status.text="Opened ${uri.lastPathSegment ?: "binary"} • ${data.size} bytes • original protected"
+            analyze(); refreshHex()
+        } catch(e:Exception) { status.text="Open failed: ${e.message}" }
     }
 
-    private fun loadHex() {
-        if (working.isEmpty()) { status.text = "Open a file first."; return }
-        hexInput.setText(working.take(4096).joinToString(" ") { "%02X".format(it.toInt() and 0xff) })
+    private fun parseOffset():Int {
+        val raw=offset.text.toString().trim()
+        val value=if(raw.startsWith("0x",true)) raw.substring(2).toLong(16) else raw.toLong()
+        require(value>=0 && value<=data.size.toLong()) { "Offset must be between 0 and ${data.size}." }
+        return value.toInt()
     }
-
-    private fun applyHex() {
-        if (working.isEmpty()) { status.text = "Open a file first."; return }
+    private fun parseHex(raw:String):ByteArray {
+        val parts=raw.trim().split(Regex("[\\s,;:]+")).filter { it.isNotBlank() }
+        require(parts.isNotEmpty()) { "Enter hexadecimal bytes." }
+        require(parts.size<=MAX_EDIT) { "Maximum 16 KiB per edit." }
+        return parts.map { require(it.matches(Regex("(?i)[0-9a-f]{2}"))){ "Invalid byte: $it" }; it.toInt(16).toByte() }.toByteArray()
+    }
+    private fun remember() {
+        if(undo.size>=12) undo.removeFirst()
+        undo.addLast(data.copyOf()); redo.clear()
+    }
+    private fun replaceBytes() {
+        try { val p=parseOffset(); val patch=parseHex(bytesField.text.toString())
+            require(p+patch.size<=data.size) { "Replacement extends past end of file." }
+            remember(); patch.copyInto(data,p); status.text="Replaced ${patch.size} bytes at 0x${p.toString(16)} in working copy."; refreshHex()
+        } catch(e:Exception) { status.text="Replace failed: ${e.message}" }
+    }
+    private fun insertBytes() {
+        try { val p=parseOffset(); val patch=parseHex(bytesField.text.toString())
+            require(data.size+patch.size<=MAX_SIZE) { "Result exceeds 64 MiB." }
+            remember(); data=data.copyOfRange(0,p)+patch+data.copyOfRange(p,data.size)
+            status.text="Inserted ${patch.size} bytes at 0x${p.toString(16)}. ELF offsets after this point may need rebuilding."; refreshHex()
+        } catch(e:Exception) { status.text="Insert failed: ${e.message}" }
+    }
+    private fun deleteBytes() {
+        try { val p=parseOffset(); val n=countField.text.toString().trim().toInt()
+            require(n in 1..MAX_EDIT && p+n<=data.size) { "Delete count must fit the file and be at most 16 KiB." }
+            remember(); data=data.copyOfRange(0,p)+data.copyOfRange(p+n,data.size)
+            status.text="Deleted $n bytes at 0x${p.toString(16)}. ELF offsets after this point may need rebuilding."; refreshHex()
+        } catch(e:Exception) { status.text="Delete failed: ${e.message}" }
+    }
+    private fun undoEdit() {
+        if(undo.isEmpty()) { status.text="Nothing to undo."; return }
+        redo.addLast(data.copyOf()); data=undo.removeLast(); status.text="Undo complete."; refreshHex()
+    }
+    private fun redoEdit() {
+        if(redo.isEmpty()) { status.text="Nothing to redo."; return }
+        undo.addLast(data.copyOf()); data=redo.removeLast(); status.text="Redo complete."; refreshHex()
+    }
+    private fun searchPattern():ByteArray {
+        val q=searchField.text.toString()
+        require(q.isNotBlank()) { "Enter text or hex bytes." }
+        val looksHex=q.trim().matches(Regex("(?i)([0-9a-f]{2})([\\s,;:]+[0-9a-f]{2})+"))
+        return if(looksHex) parseHex(q) else q.toByteArray(Charsets.UTF_8)
+    }
+    private fun findBytes() {
+        try { val pattern=searchPattern(); val i=indexOf(data,pattern,0)
+            if(i<0) status.text="No match found." else { offset.setText("0x${i.toString(16)}"); status.text="Match at file offset 0x${i.toString(16)} ($i)."; refreshHex() }
+        } catch(e:Exception) { status.text="Search failed: ${e.message}" }
+    }
+    private fun replaceAll() {
         try {
-            val tokens = hexInput.text.toString().trim().split(Regex("[\\s,;]+")).filter { it.isNotBlank() }
-            require(tokens.isNotEmpty()) { "Enter at least one hexadecimal byte." }
-            require(tokens.size <= 4096) { "Edit is limited to 4096 bytes per operation." }
-            val patch = tokens.map {
-                require(it.matches(Regex("(?i)[0-9a-f]{2}"))) { "Invalid byte '$it'. Use exactly two hex digits per byte." }
-                it.toInt(16).toByte()
-            }.toByteArray()
-            require(patch.size <= working.size) { "Patch cannot extend the file. Choose an existing range." }
-            patch.copyInto(working, 0)
-            status.text = "Applied ${patch.size} bytes at offset 0 to the working copy. Original remains unchanged."
-            report.text = ElfReport(working).render()
-        } catch (e: Exception) {
-            status.text = "Edit not applied: ${e.message}"
+            val pattern=searchPattern(); val replacement=parseHex(bytesField.text.toString())
+            require(pattern.size==replacement.size) { "Replacement must have exactly ${pattern.size} bytes." }
+            val hits=mutableListOf<Int>(); var p=0
+            while(true) { val i=indexOf(data,pattern,p); if(i<0) break; hits.add(i); p=i+pattern.size }
+            require(hits.isNotEmpty()) { "No matches found." }
+            remember(); hits.forEach { replacement.copyInto(data,it) }
+            status.text="Replaced ${hits.size} occurrence(s). File length and later offsets unchanged."; refreshHex()
+        } catch(e:Exception) { status.text="Replace-all failed: ${e.message}" }
+    }
+    private fun indexOf(hay:ByteArray,needle:ByteArray,start:Int):Int {
+        if(needle.isEmpty() || start<0 || needle.size>hay.size) return -1
+        for(i in start..hay.size-needle.size) { var ok=true
+            for(j in needle.indices) if(hay[i+j]!=needle[j]) { ok=false; break }
+            if(ok) return i
         }
+        return -1
     }
-
-    private fun searchStrings() {
-        if (working.isEmpty()) { status.text = "Open a file first."; return }
-        val query = searchInput.text.toString()
-        if (query.isEmpty()) { status.text = "Enter text to search for."; return }
-        val text = working.toString(Charsets.ISO_8859_1)
-        val index = text.indexOf(query, ignoreCase = true)
-        status.text = if (index >= 0) "First match at file offset 0x${index.toString(16).uppercase()} ($index)." else "No match found."
-    }
-
-    private fun suggestedName(): String {
-        val name = sourceUri?.lastPathSegment?.substringAfterLast('/') ?: "library.so"
-        return if (name.endsWith(".so", true)) name.removeSuffix(".so") + "-edited.so" else "$name-edited.so"
-    }
-
-    private fun writeCopy(uri: Uri) {
+    private fun refreshHex() {
+        if(!::hexView.isInitialized) return
+        if(data.isEmpty()) { hexView.text=""; return }
         try {
-            contentResolver.openOutputStream(uri, "w")?.use { it.write(working) }
-                ?: error("Unable to create output file.")
-            status.text = "Saved a separate copy (${working.size} bytes). Source file was not overwritten."
-        } catch (e: Exception) {
-            status.text = "Save failed: ${e.message}"
-        }
-    }
-
-    private class ElfReport(private val b: ByteArray) {
-        private fun u8(i: Int) = b[i].toInt() and 0xff
-        private fun u16(i: Int): Int = if (little) u8(i) or (u8(i + 1) shl 8) else (u8(i) shl 8) or u8(i + 1)
-        private fun u32(i: Int): Long = if (little) {
-            (u8(i).toLong() or (u8(i+1).toLong() shl 8) or (u8(i+2).toLong() shl 16) or (u8(i+3).toLong() shl 24))
-        } else ((u8(i).toLong() shl 24) or (u8(i+1).toLong() shl 16) or (u8(i+2).toLong() shl 8) or u8(i+3).toLong())
-        private fun u64(i: Int): Long {
-            val v = if (little) ByteBuffer.wrap(b, i, 8).order(ByteOrder.LITTLE_ENDIAN).long
-                    else ByteBuffer.wrap(b, i, 8).order(ByteOrder.BIG_ENDIAN).long
-            return v
-        }
-        private val valid get() = b.size >= 16 && b[0] == 0x7f.toByte() && b[1] == 0x45.toByte() && b[2] == 0x4c.toByte() && b[3] == 0x46.toByte()
-        private val is64 get() = valid && u8(4) == 2
-        private val little get() = valid && u8(5) == 1
-        fun render(): String {
-            if (!valid) return "Not a valid ELF file (missing ELF magic). It may be another binary format."
-            if (u8(4) !in 1..2 || u8(5) !in 1..2) return "ELF header found, but class or byte order is invalid."
-            val machine = u16(18)
-            val arch = when (machine) {
-                3 -> "x86"; 8 -> "MIPS"; 20 -> "PowerPC"; 21 -> "PowerPC64"
-                40 -> "ARM (32-bit)"; 62 -> "x86-64"; 183 -> "AArch64 (ARM64)"; 243 -> "RISC-V"
-                else -> "Unknown (e_machine=$machine)"
+            val p=parseOffset(); val end=minOf(data.size,p+256); val out=StringBuilder()
+            var row=p
+            while(row<end) {
+                val stop=minOf(row+16,end)
+                out.append("%08X  ".format(row))
+                for(i in row until row+16) out.append(if(i<stop) "%02X ".format(data[i].toInt() and 255) else "   ")
+                out.append(" ")
+                for(i in row until stop) { val v=data[i].toInt() and 255; out.append(if(v in 32..126) v.toChar() else '.') }
+                out.append('\n'); row=stop
             }
-            val type = when (u16(16)) { 1 -> "Relocatable"; 2 -> "Executable"; 3 -> "Shared object"; 4 -> "Core"; else -> "Other" }
-            val bits = if (is64) 64 else 32
-            val phoff = if (is64) u64(32) else u32(28)
-            val shoff = if (is64) u64(40) else u32(32)
-            val phentsize = u16(if (is64) 54 else 42)
-            val phnum = u16(if (is64) 56 else 44)
-            val shentsize = u16(if (is64) 58 else 46)
-            val shnum = u16(if (is64) 60 else 48)
-            val lines = mutableListOf(
-                "Format: ELF shared library / executable",
-                "Class: ELF$bits",
-                "Architecture: $arch",
-                "Byte order: ${if (little) "Little-endian" else "Big-endian"}",
-                "Object type: $type",
-                "Entry point: 0x${(if (is64) u64(24) else u32(24)).toString(16)}",
-                "Program headers: $phnum (entry size $phentsize, offset $phoff)",
-                "Section headers: $shnum (entry size $shentsize, offset $shoff)",
-                "File size: ${b.size} bytes"
-            )
-            if (shoff >= 0 && shoff < b.size && shentsize > 0 && shnum > 0 && shnum < 4096) {
-                val end = shoff + shentsize.toLong() * shnum
-                if (end <= b.size) {
-                    lines += ""
-                    lines += "Sections (name indexes require section-name table):"
-                    repeat(shnum) { n ->
-                        val p = (shoff + n.toLong() * shentsize).toInt()
-                        val name = u32(p).toString()
-                        val flags = if (is64) u64(p + 8) else u32(p + 8)
-                        val offset = if (is64) u64(p + 24) else u32(p + 16)
-                        val size = if (is64) u64(p + 32) else u32(p + 20)
-                        lines += "[$n] nameIndex=$name flags=0x${flags.toString(16)} offset=0x${offset.toString(16)} size=$size"
-                    }
-                } else lines += "Section table is outside the file; header may be damaged."
-            }
-            lines += ""
-            lines += "Printable strings (first 120):"
-            val strings = Regex("[ -~]{4,}").findAll(b.toString(Charsets.ISO_8859_1)).take(120).map { it.value }
-            lines += strings.toList().ifEmpty { listOf("(none found)") }
-            return lines.joinToString("\n")
-        }
-        companion object { const val UNUSED = 0 }
+            hexView.text=out.toString()
+        } catch(e:Exception) { hexView.text="Invalid offset: ${e.message}" }
     }
-
-    companion object { private const val MAX_FILE_SIZE = 64 * 1024 * 1024 }
+    private fun analyze() {
+        if(!::report.isInitialized || data.isEmpty()) return
+        report.text=try { SoElfParser(data).report() } catch(e:Exception) { "ELF analysis error: ${e.message}" }
+    }
+    private fun compareOriginal() {
+        if(original.isEmpty()) return
+        var first=-1; val limit=minOf(original.size,data.size)
+        for(i in 0 until limit) if(original[i]!=data[i]) { first=i; break }
+        val changed=if(first<0 && original.size==data.size) "No differences." else "First difference: ${if(first<0) "file length" else "0x${first.toString(16)}"}\nOriginal size: ${original.size}\nEdited size: ${data.size}\nLength delta: ${data.size-original.size}"
+        status.text=changed
+        if(first>=0) { offset.setText("0x${first.toString(16)}"); refreshHex() }
+    }
+    private fun outputName():String {
+        val n=sourceUri?.lastPathSegment?.substringAfterLast('/') ?: "library.so"
+        return if(n.endsWith(".so",true)) n.dropLast(3)+"-edited.so" else "$n-edited.so"
+    }
+    private fun saveFile(uri:Uri) {
+        try { contentResolver.openOutputStream(uri,"w")?.use { it.write(data) } ?: error("Cannot write output.")
+            status.text="Saved separate copy • ${data.size} bytes. Original source was not changed."
+        } catch(e:Exception) { status.text="Save failed: ${e.message}" }
+    }
+    companion object { private const val MAX_SIZE=64*1024*1024; private const val MAX_EDIT=16*1024 }
 }
