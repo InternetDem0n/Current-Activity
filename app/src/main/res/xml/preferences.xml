@@ -70,6 +70,12 @@
             app:iconSpaceReserved="false" />
 
         <androidx.preference.Preference
+            android:key="so_editor"
+            android:title="SO Editor & Analyzer"
+            android:summary="Inspect ELF shared libraries and edit a separate copy safely"
+            app:iconSpaceReserved="false" />
+
+        <androidx.preference.Preference
             android:key="runtime_inspector"
             android:title="Runtime Inspector"
             android:summary="View app metadata and permitted memory results on a dedicated page"
