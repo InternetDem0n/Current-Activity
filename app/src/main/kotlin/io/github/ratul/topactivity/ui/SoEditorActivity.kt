@@ -60,7 +60,7 @@ class SoEditorActivity : AppCompatActivity() {
         offset.setText("0")
         body.addView(offset)
         btn("GO TO OFFSET") { refreshHex() }
-        hexView=TextView(this).apply { textIsSelectable=true; typeface=android.graphics.Typeface.MONOSPACE; textSize=12f }
+        hexView=TextView(this).apply { setTextIsSelectable(true); typeface=android.graphics.Typeface.MONOSPACE; textSize=12f }
         body.addView(hexView)
         label("EDIT BYTES",18f)
         label("Enter bytes separated by spaces, e.g. 48 89 E5. These operations change only the in-memory copy.")
