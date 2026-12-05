@@ -83,7 +83,7 @@ class SoEditorActivity : AppCompatActivity() {
         btn("SAVE EDITED COPY AS…") { if(data.isNotEmpty()) saveDoc.launch(outputName()) else status.text="Open a file first." }
         btn("RE-ANALYZE ELF / REFRESH VIEW") { analyze() }
         label("ELF ANALYSIS • SECTIONS • SYMBOLS • DEPENDENCIES",18f)
-        report=TextView(this).apply { textIsSelectable=true; textSize=12f; typeface=android.graphics.Typeface.MONOSPACE }
+        report=TextView(this).apply { setTextIsSelectable(true); textSize=12f; typeface=android.graphics.Typeface.MONOSPACE }
         body.addView(report)
         setContentView(root)
         refreshHex()
