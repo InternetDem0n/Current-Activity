@@ -71,7 +71,7 @@
 
         <androidx.preference.Preference
             android:key="so_editor"
-            android:title="SO Editor & Analyzer"
+            android:title="SO Editor &amp; Analyzer"
             android:summary="Inspect ELF shared libraries and edit a separate copy safely"
             app:iconSpaceReserved="false" />
 
